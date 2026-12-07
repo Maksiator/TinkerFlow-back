@@ -106,7 +106,28 @@ public record PrinterSummaryResponse(
     int TotalModelsFailed,
     int TotalBatchesCompleted,
     int TotalGroups,
-    List<PrinterGroupSummaryDto> GroupsSummary
+    List<PrinterGroupSummaryDto> GroupsSummary,
+    BranchPrinterMatrixDto? Matrix = null
+);
+
+public record BranchPrinterMatrixDto(
+    List<MatrixPrinterColumnDto> Printers,
+    List<MatrixBranchRowDto> Branches,
+    int GrandTotalPrinted
+);
+
+public record MatrixPrinterColumnDto(
+    string Key,
+    string Name,
+    bool IsOffice,
+    int TotalPrinted
+);
+
+public record MatrixBranchRowDto(
+    Guid BranchId,
+    string BranchName,
+    int TotalPrinted,
+    Dictionary<string, int> CountsByPrinter
 );
 
 public record PrinterGroupSummaryDto(
@@ -127,7 +148,8 @@ public record PrinterBatchSummaryDto(
     PrintBatchState Status,
     int ModelsPrintedCount,
     int ModelsFailedCount,
-    List<PrinterJobSummaryDto> Jobs
+    List<PrinterJobSummaryDto> Jobs,
+    bool IsHandledByOffice = false
 );
 
 public record PrinterJobSummaryDto(

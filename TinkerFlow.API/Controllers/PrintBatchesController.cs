@@ -372,7 +372,7 @@ public class PrintBatchesController : ControllerBase
     public async Task<IActionResult> GetPrinterSummary(
         [FromQuery] DateTime? fromDate,
         [FromQuery] DateTime? toDate,
-        [FromQuery] Guid? printerId,
+        [FromQuery] string? printerId,
         [FromQuery] string? dateField = "lessonDate")
     {
         var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
@@ -385,16 +385,6 @@ public class PrintBatchesController : ControllerBase
 
         if (currentUser == null)
             return Unauthorized();
-
-        Guid? targetPrinterId = null;
-        if (currentUser.Role == UserRole.Printer)
-        {
-            targetPrinterId = currentUser.Id;
-        }
-        else if (currentUser.Role == UserRole.Admin || currentUser.Role == UserRole.Coordinator)
-        {
-            targetPrinterId = printerId;
-        }
 
         var query = _context.PrintBatches
             .Include(pb => pb.Group)
@@ -409,9 +399,25 @@ public class PrintBatchesController : ControllerBase
             .Where(pb => pb.Status != PrintBatchState.NoPrints)
             .AsQueryable();
 
-        if (targetPrinterId.HasValue)
+        if (currentUser.Role == UserRole.Printer)
         {
-            query = query.Where(pb => pb.Group != null && pb.Group.AssignedPrinterId == targetPrinterId.Value);
+            // Drukarz widzi w swoim rozliczeniu wyłącznie paczki ze swoich grup, które NIE zostały przejęte przez Biuro
+            query = query.Where(pb => !pb.IsHandledByOffice && pb.Group != null && pb.Group.AssignedPrinterId == currentUser.Id);
+        }
+        else if ((currentUser.Role == UserRole.Admin || currentUser.Role == UserRole.Coordinator) && !string.IsNullOrWhiteSpace(printerId))
+        {
+            if (printerId.Equals("office", StringComparison.OrdinalIgnoreCase))
+            {
+                query = query.Where(pb => pb.IsHandledByOffice);
+            }
+            else if (printerId.Equals("unassigned", StringComparison.OrdinalIgnoreCase))
+            {
+                query = query.Where(pb => !pb.IsHandledByOffice && (pb.Group == null || pb.Group.AssignedPrinterId == null));
+            }
+            else if (Guid.TryParse(printerId, out var targetPrinterId))
+            {
+                query = query.Where(pb => !pb.IsHandledByOffice && pb.Group != null && pb.Group.AssignedPrinterId == targetPrinterId);
+            }
         }
 
         if (currentUser.Role == UserRole.Coordinator)
@@ -461,6 +467,9 @@ public class PrintBatchesController : ControllerBase
         int totalBatchesCompleted = 0;
 
         var groupsSummary = new List<PrinterGroupSummaryDto>();
+
+        var printerColumnsMap = new Dictionary<string, (string Name, bool IsOffice, int TotalPrinted)>();
+        var branchRowsMap = new Dictionary<Guid, (string BranchName, int TotalPrinted, Dictionary<string, int> CountsByPrinter)>();
 
         foreach (var entry in groupsMap)
         {
@@ -512,6 +521,51 @@ public class PrintBatchesController : ControllerBase
                 groupModelsPrinted += batchPrinted;
                 groupModelsFailed += batchFailed;
 
+                if (batchPrinted > 0)
+                {
+                    string effectivePrinterKey;
+                    string effectivePrinterName;
+                    bool isOfficePrinter = false;
+
+                    if (b.IsHandledByOffice)
+                    {
+                        effectivePrinterKey = "office";
+                        effectivePrinterName = "Biuro";
+                        isOfficePrinter = true;
+                    }
+                    else if (group?.AssignedPrinterId != null && group.AssignedPrinter != null)
+                    {
+                        effectivePrinterKey = group.AssignedPrinterId.Value.ToString();
+                        effectivePrinterName = $"{group.AssignedPrinter.FirstName} {group.AssignedPrinter.LastName}".Trim();
+                    }
+                    else
+                    {
+                        effectivePrinterKey = "unassigned";
+                        effectivePrinterName = "Brak przypisania";
+                    }
+
+                    if (printerColumnsMap.TryGetValue(effectivePrinterKey, out var existingPrinterCol))
+                    {
+                        printerColumnsMap[effectivePrinterKey] = (existingPrinterCol.Name, existingPrinterCol.IsOffice, existingPrinterCol.TotalPrinted + batchPrinted);
+                    }
+                    else
+                    {
+                        printerColumnsMap[effectivePrinterKey] = (effectivePrinterName, isOfficePrinter, batchPrinted);
+                    }
+
+                    var branchId = group?.BranchId ?? Guid.Empty;
+                    var branchName = group?.Branch?.Name ?? "Nieznany oddział";
+
+                    if (!branchRowsMap.TryGetValue(branchId, out var existingBranchRow))
+                    {
+                        existingBranchRow = (branchName, 0, new Dictionary<string, int>());
+                    }
+
+                    existingBranchRow.CountsByPrinter.TryGetValue(effectivePrinterKey, out var prevCount);
+                    existingBranchRow.CountsByPrinter[effectivePrinterKey] = prevCount + batchPrinted;
+                    branchRowsMap[branchId] = (existingBranchRow.BranchName, existingBranchRow.TotalPrinted + batchPrinted, existingBranchRow.CountsByPrinter);
+                }
+
                 batchSummaries.Add(new PrinterBatchSummaryDto(
                     b.Id,
                     b.LessonDate,
@@ -519,7 +573,8 @@ public class PrintBatchesController : ControllerBase
                     b.Status,
                     batchPrinted,
                     batchFailed,
-                    jobsList
+                    jobsList,
+                    b.IsHandledByOffice
                 ));
             }
 
@@ -527,12 +582,21 @@ public class PrintBatchesController : ControllerBase
             totalModelsFailed += groupModelsFailed;
             totalBatchesCompleted += groupBatchesCompleted;
 
-            var printerName = group.AssignedPrinter != null
+            var basePrinterName = group?.AssignedPrinter != null
                 ? $"{group.AssignedPrinter.FirstName} {group.AssignedPrinter.LastName}".Trim()
                 : null;
 
+            bool allOffice = groupBatches.Count > 0 && groupBatches.All(x => x.IsHandledByOffice);
+            bool anyOffice = groupBatches.Any(x => x.IsHandledByOffice);
+
+            string? printerName = allOffice
+                ? "Biuro"
+                : (anyOffice
+                    ? (basePrinterName != null ? $"{basePrinterName} + Biuro" : "Biuro")
+                    : basePrinterName);
+
             groupsSummary.Add(new PrinterGroupSummaryDto(
-                group.Id,
+                group!.Id,
                 group.Name,
                 group.Branch?.Name,
                 printerName,
@@ -543,12 +607,42 @@ public class PrintBatchesController : ControllerBase
             ));
         }
 
+        var matrixPrinters = printerColumnsMap
+            .Where(kvp => kvp.Value.TotalPrinted > 0)
+            .OrderBy(kvp => kvp.Key == "unassigned" ? 2 : (kvp.Value.IsOffice ? 1 : 0))
+            .ThenBy(kvp => kvp.Value.Name)
+            .Select(kvp => new MatrixPrinterColumnDto(
+                kvp.Key,
+                kvp.Value.Name,
+                kvp.Value.IsOffice,
+                kvp.Value.TotalPrinted
+            ))
+            .ToList();
+
+        var matrixBranches = branchRowsMap
+            .Where(kvp => kvp.Value.TotalPrinted > 0)
+            .OrderBy(kvp => kvp.Value.BranchName)
+            .Select(kvp => new MatrixBranchRowDto(
+                kvp.Key,
+                kvp.Value.BranchName,
+                kvp.Value.TotalPrinted,
+                kvp.Value.CountsByPrinter
+            ))
+            .ToList();
+
+        var matrix = new BranchPrinterMatrixDto(
+            matrixPrinters,
+            matrixBranches,
+            matrixPrinters.Sum(p => p.TotalPrinted)
+        );
+
         var response = new PrinterSummaryResponse(
             totalModelsPrinted,
             totalModelsFailed,
             totalBatchesCompleted,
             groupsSummary.Count,
-            groupsSummary.OrderByDescending(g => g.ModelsPrintedCount).ToList()
+            groupsSummary.OrderByDescending(g => g.ModelsPrintedCount).ToList(),
+            matrix
         );
 
         return Ok(response);
