@@ -8,6 +8,7 @@ using Scalar.AspNetCore;
 using System.Text;
 using TinkerFlow.API.Extensions;
 using TinkerFlow.Domain.Entities;
+using TinkerFlow.Domain.Enums;
 using TinkerFlow.Infrastructure;
 using TinkerFlow.Infrastructure.Services;
 
@@ -119,6 +120,51 @@ using (var scope = app.Services.CreateScope())
         // Ta linijka rozwiązuje Twój problem. Automatycznie aplikuje
         // wszystkie brakujące migracje z folderu Migrations do pliku tinkerflow.db
         await context.Database.MigrateAsync();
+
+        // Idempotentna normalizacja osobnych list numeracji: Zwykłe (1..N) i Zaawansowane (1..M)
+        var allProjects = await context.Projects
+            .OrderBy(p => p.SequenceOrder)
+            .ThenBy(p => p.Name)
+            .ToListAsync();
+
+        if (allProjects.Count > 0)
+        {
+            bool changed = false;
+
+            foreach (var p in allProjects)
+            {
+                if (p.Software == ProjectSoftware.SolidWorks && !p.IsAdvanced)
+                {
+                    p.IsAdvanced = true;
+                    changed = true;
+                }
+            }
+
+            var standardProjects = allProjects.Where(p => !p.IsAdvanced).ToList();
+            for (int i = 0; i < standardProjects.Count; i++)
+            {
+                if (standardProjects[i].SequenceOrder != i + 1)
+                {
+                    standardProjects[i].SequenceOrder = i + 1;
+                    changed = true;
+                }
+            }
+
+            var advancedProjects = allProjects.Where(p => p.IsAdvanced).ToList();
+            for (int i = 0; i < advancedProjects.Count; i++)
+            {
+                if (advancedProjects[i].SequenceOrder != i + 1)
+                {
+                    advancedProjects[i].SequenceOrder = i + 1;
+                    changed = true;
+                }
+            }
+
+            if (changed)
+            {
+                await context.SaveChangesAsync();
+            }
+        }
     }
     catch (Exception ex)
     {

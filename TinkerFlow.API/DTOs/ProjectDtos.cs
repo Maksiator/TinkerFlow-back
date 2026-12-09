@@ -8,8 +8,8 @@ namespace TinkerFlow.API.DTOs;
 // --- TWOJE OBECNE DTO (Zostają bez zmian) ---
 public record CreateProjectRequest(
     string Name,
-    string Code,
-    int SequenceOrder,
+    string? Code = "",
+    int? SequenceOrder = null,
     bool IsPractice = false,
     bool IsYearBoundary = false,
     ProjectSoftware Software = ProjectSoftware.Tinkercad,
@@ -18,8 +18,8 @@ public record CreateProjectRequest(
 
 public record UpdateProjectRequest(
     string Name,
-    string Code,
-    int SequenceOrder,
+    string? Code = "",
+    int SequenceOrder = 1,
     bool IsPractice = false,
     bool IsYearBoundary = false,
     ProjectSoftware Software = ProjectSoftware.Tinkercad,

@@ -32,13 +32,13 @@ public class ProjectsController : ControllerBase
 
         if (isAdvanced.HasValue)
         {
-            query = query.Where(p => p.IsAdvanced == isAdvanced.Value);
+            query = query.Where(p => (p.IsAdvanced || p.Software == ProjectSoftware.SolidWorks) == isAdvanced.Value);
         }
 
         var projects = await query
-            .OrderBy(p => p.Software)
-            .ThenBy(p => p.IsAdvanced)
+            .OrderBy(p => p.IsAdvanced || p.Software == ProjectSoftware.SolidWorks)
             .ThenBy(p => p.SequenceOrder)
+            .ThenBy(p => p.Name)
             .ToListAsync();
         return Ok(projects);
     }
@@ -71,22 +71,37 @@ public class ProjectsController : ControllerBase
         var trimmedName = request.Name?.Trim() ?? string.Empty;
         var trimmedCode = request.Code?.Trim() ?? string.Empty;
 
-        if (string.IsNullOrWhiteSpace(trimmedName) || string.IsNullOrWhiteSpace(trimmedCode))
+        if (string.IsNullOrWhiteSpace(trimmedName))
         {
-            return BadRequest(new { message = "Nazwa i kod projektu są wymagane." });
+            return BadRequest(new { message = "Nazwa projektu jest wymagana." });
         }
 
+        var effectiveIsAdvanced = request.IsAdvanced || request.Software == ProjectSoftware.SolidWorks;
+
         var existingProject = await _context.Projects.FirstOrDefaultAsync(p =>
-            p.Name.ToLower() == trimmedName.ToLower() ||
-            p.Code.ToLower() == trimmedCode.ToLower());
+            (!string.IsNullOrEmpty(trimmedCode) && p.Code.ToLower() == trimmedCode.ToLower()) ||
+            (p.Name.ToLower() == trimmedName.ToLower() && (p.IsAdvanced || p.Software == ProjectSoftware.SolidWorks) == effectiveIsAdvanced));
 
         if (existingProject != null)
         {
-            string reason = existingProject.Code.Equals(trimmedCode, StringComparison.OrdinalIgnoreCase)
+            string reason = !string.IsNullOrEmpty(trimmedCode) && existingProject.Code.Equals(trimmedCode, StringComparison.OrdinalIgnoreCase)
                 ? $"Projekt z kodem '{trimmedCode}' już istnieje ({existingProject.Name})."
-                : $"Projekt o nazwie '{trimmedName}' już istnieje (kod: {existingProject.Code}).";
+                : $"Projekt o nazwie '{trimmedName}' już istnieje na tej liście{(string.IsNullOrEmpty(existingProject.Code) ? "" : $" (kod: {existingProject.Code})")}.";
 
             return Conflict(new { message = reason });
+        }
+
+        int targetSequenceOrder;
+        if (request.SequenceOrder.HasValue && request.SequenceOrder.Value > 0)
+        {
+            targetSequenceOrder = request.SequenceOrder.Value;
+        }
+        else
+        {
+            var maxOrder = await _context.Projects
+                .Where(p => (p.IsAdvanced || p.Software == ProjectSoftware.SolidWorks) == effectiveIsAdvanced)
+                .MaxAsync(p => (int?)p.SequenceOrder) ?? 0;
+            targetSequenceOrder = maxOrder + 1;
         }
 
         var newProject = new Project
@@ -94,11 +109,11 @@ public class ProjectsController : ControllerBase
             Id = Guid.NewGuid(),
             Name = trimmedName,
             Code = trimmedCode,
-            SequenceOrder = request.SequenceOrder,
+            SequenceOrder = targetSequenceOrder,
             IsPractice = request.IsPractice,
             IsYearBoundary = request.IsYearBoundary,
             Software = request.Software,
-            IsAdvanced = request.IsAdvanced
+            IsAdvanced = effectiveIsAdvanced
         };
 
         _context.Projects.Add(newProject);
@@ -130,30 +145,52 @@ public class ProjectsController : ControllerBase
         var newProjects = new List<Project>();
         
         var existingProjects = await _context.Projects
-            .Select(p => new { p.Code, p.Name })
+            .Select(p => new { p.Code, p.Name, IsAdv = p.IsAdvanced || p.Software == ProjectSoftware.SolidWorks, p.SequenceOrder })
             .ToListAsync();
+
+        int maxStdOrder = existingProjects.Where(p => !p.IsAdv).Select(p => (int?)p.SequenceOrder).Max() ?? 0;
+        int maxAdvOrder = existingProjects.Where(p => p.IsAdv).Select(p => (int?)p.SequenceOrder).Max() ?? 0;
 
         foreach (var req in requests)
         {
-            var codeTrimmed = req.Code.Trim();
-            var nameTrimmed = req.Name.Trim();
+            var codeTrimmed = req.Code?.Trim() ?? string.Empty;
+            var nameTrimmed = req.Name?.Trim() ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(nameTrimmed)) continue;
 
-            var exists = existingProjects.Any(p => 
-                (!string.IsNullOrEmpty(codeTrimmed) && p.Code == codeTrimmed) || 
-                (string.IsNullOrEmpty(codeTrimmed) && p.Name == nameTrimmed));
+            var effectiveIsAdv = req.IsAdvanced || req.Software == ProjectSoftware.SolidWorks;
 
-            if (!exists)
+            var existsInDb = existingProjects.Any(p => 
+                (!string.IsNullOrEmpty(codeTrimmed) && p.Code.Equals(codeTrimmed, StringComparison.OrdinalIgnoreCase)) || 
+                (p.Name.Equals(nameTrimmed, StringComparison.OrdinalIgnoreCase) && p.IsAdv == effectiveIsAdv));
+
+            var existsInBatch = newProjects.Any(p =>
+                (!string.IsNullOrEmpty(codeTrimmed) && p.Code.Equals(codeTrimmed, StringComparison.OrdinalIgnoreCase)) ||
+                (p.Name.Equals(nameTrimmed, StringComparison.OrdinalIgnoreCase) && (p.IsAdvanced || p.Software == ProjectSoftware.SolidWorks) == effectiveIsAdv));
+
+            if (!existsInDb && !existsInBatch)
             {
+                int seqOrder;
+                if (req.SequenceOrder.HasValue && req.SequenceOrder.Value > 0)
+                {
+                    seqOrder = req.SequenceOrder.Value;
+                    if (effectiveIsAdv) maxAdvOrder = Math.Max(maxAdvOrder, seqOrder);
+                    else maxStdOrder = Math.Max(maxStdOrder, seqOrder);
+                }
+                else
+                {
+                    seqOrder = effectiveIsAdv ? ++maxAdvOrder : ++maxStdOrder;
+                }
+
                 newProjects.Add(new Project
                 {
                     Id = Guid.NewGuid(),
                     Name = nameTrimmed,
                     Code = codeTrimmed, 
-                    SequenceOrder = req.SequenceOrder,
+                    SequenceOrder = seqOrder,
                     IsPractice = req.IsPractice,
                     IsYearBoundary = req.IsYearBoundary,
                     Software = req.Software,
-                    IsAdvanced = req.IsAdvanced
+                    IsAdvanced = effectiveIsAdv
                 });
             }
         }
@@ -178,13 +215,38 @@ public class ProjectsController : ControllerBase
             return NotFound(new { message = "Nie znaleziono projektu o podanym ID." });
         }
 
-        existingProject.Name = request.Name;
-        existingProject.Code = request.Code;
-        existingProject.SequenceOrder = request.SequenceOrder;
+        var trimmedName = request.Name?.Trim() ?? string.Empty;
+        var trimmedCode = request.Code?.Trim() ?? string.Empty;
+
+        if (string.IsNullOrWhiteSpace(trimmedName))
+        {
+            return BadRequest(new { message = "Nazwa projektu jest wymagana." });
+        }
+
+        var effectiveIsAdvanced = request.IsAdvanced || request.Software == ProjectSoftware.SolidWorks;
+
+        var conflict = await _context.Projects.FirstOrDefaultAsync(p =>
+            p.Id != id && (
+                (!string.IsNullOrEmpty(trimmedCode) && p.Code.ToLower() == trimmedCode.ToLower()) ||
+                (p.Name.ToLower() == trimmedName.ToLower() && (p.IsAdvanced || p.Software == ProjectSoftware.SolidWorks) == effectiveIsAdvanced)
+            ));
+
+        if (conflict != null)
+        {
+            string reason = !string.IsNullOrEmpty(trimmedCode) && conflict.Code.Equals(trimmedCode, StringComparison.OrdinalIgnoreCase)
+                ? $"Projekt z kodem '{trimmedCode}' już istnieje ({conflict.Name})."
+                : $"Projekt o nazwie '{trimmedName}' już istnieje na tej liście.";
+
+            return Conflict(new { message = reason });
+        }
+
+        existingProject.Name = trimmedName;
+        existingProject.Code = trimmedCode;
+        existingProject.SequenceOrder = request.SequenceOrder > 0 ? request.SequenceOrder : 1;
         existingProject.IsPractice = request.IsPractice;
         existingProject.IsYearBoundary = request.IsYearBoundary;
         existingProject.Software = request.Software;
-        existingProject.IsAdvanced = request.IsAdvanced;
+        existingProject.IsAdvanced = effectiveIsAdvanced;
 
         await _context.SaveChangesAsync();
 
